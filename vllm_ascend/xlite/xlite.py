@@ -1557,8 +1557,11 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         """Build one sparse-MLA layer's family tuple: (main latent k, optional pe plane, indexer kpool, tail ring).
 
         The tail entry is the runner's paged tail-ring pool, passed through as the
-        ``[blocks, >= index_kpool, 2*index_head_dim]`` fp32 view (each row is one
-        pool slot's ``[k | gate]`` pair); compress/spill is its sole consumer.
+        ``[blocks, >= ring_capacity, 2*index_head_dim]`` fp32 view (each row is one pool
+        slot's ``[k | gate]`` pair); compress/spill is its sole consumer. The ring
+        capacity is ``block_sizes[2]`` — ``index_kpool`` plus the speculative lookahead
+        when MTP is active (``get_kpool_tail_ring_capacity``), so it exceeds
+        ``index_kpool`` under speculation.
         """
         xcfg = self.xlite_config
         main, indexer_entry, *tail_entries = entries
@@ -1571,10 +1574,11 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         family = [k_cache, k_cache[..., :0], indexers[0]]  # NoPE: no rope plane, pe slot stays an empty view
         if tail_entries:
             (tail,) = self._cache_components(tail_entries[0])
-            if tail.dim() != 3 or tail.shape[1] < xcfg.index_kpool or tail.shape[2] != 2 * xcfg.index_head_dim:
+            ring_capacity = xcfg.block_sizes[2]
+            if tail.dim() != 3 or tail.shape[1] < ring_capacity or tail.shape[2] != 2 * xcfg.index_head_dim:
                 raise ValueError(
                     f"xlite: layer {layer} tail ring pool {tuple(tail.shape)} does not match "
-                    f"[blocks, >= {xcfg.index_kpool}, {2 * xcfg.index_head_dim}]"
+                    f"[blocks, >= {ring_capacity}, {2 * xcfg.index_head_dim}]"
                 )
             family.append(tail)
         return tuple(family)
@@ -1685,6 +1689,11 @@ class XliteWrapper:
         ]
         # Persistent one-token batch for DP dummy runs (`dummy_batch`): constant, allocated once.
         self._dummy_attn_metadata = self._init_dummy_metadata(xlite_config)
+        # Widened MTP state-descriptor buffers per mamba group id: ``(table, span_cols)``.
+        # Rewritten in place each step so the table address stays stable across forwards
+        # (graph capture replays hold the address); capacity grows only.
+        self._mamba_state_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._linear_conv_kernel_dim: int = xlite_config.linear_conv_kernel_dim
 
         # init_tensor_pool_for: xlite >= 0.2.0rc8; older xlite: plain pool + process-wide HCCL_BUFFSIZE
         if hasattr(self.xlite_model, "init_tensor_pool_for"):
@@ -1852,12 +1861,99 @@ class XliteWrapper:
             state_table = mamba_get_block_table_tensor(table, seq_lens, spec, align, num_speculative_blocks)
         return state_table[:, :1].to(dtype=torch.int32).contiguous()
 
+    def _num_accepted_tokens(self) -> torch.Tensor | None:
+        """Per-request accepted counts from the native GDN metadata, if spec decode is active."""
+        attn_metadata = get_forward_context().attn_metadata
+        values = attn_metadata.values() if isinstance(attn_metadata, dict) else attn_metadata
+        for metadata in values if values is not None else ():
+            accepted = getattr(metadata, "num_accepted_tokens", None)
+            if accepted is None:
+                continue
+            # GDN metadata keeps accepted counts for speculative rows only, in
+            # the original request order. Expand them to the full batch so the
+            # xlite state table rows line up with the common block tables.
+            spec_rows = getattr(metadata, "spec_sequence_masks", None)
+            if spec_rows is not None:
+                mask = spec_rows.to(device=accepted.device, dtype=torch.bool)
+                if mask.numel() > accepted.numel():
+                    expanded = torch.zeros(mask.numel(), dtype=accepted.dtype, device=accepted.device)
+                    expanded[mask] = accepted
+                    return expanded
+                if mask.numel() == accepted.numel():
+                    # Full-graph padding keeps accepted at graph width and
+                    # appends dummy ones after the real rows. Zero the padded
+                    # rows so they are not treated as speculative state rows.
+                    return torch.where(mask, accepted, torch.zeros_like(accepted))
+            return accepted
+        return None
+
+    def _accepted_state_page(
+        self, group_id: int, table: torch.Tensor, num_accepted: torch.Tensor | None, lens: torch.Tensor
+    ) -> torch.Tensor:
+        """Rewrite the scheduler's mamba block table into xlite's widened state-descriptor layout.
+
+        The scheduler table ``[rows, W]`` (``W = num_spec + 1``) holds the live page (col 0)
+        and the per-draft snapshot pages: column j is the state-after page of verify-span
+        token j, where token 0 is the already-committed token. The xlite kernels consume ONE
+        widened table ``[rows, W+4]`` (GVirt ``hybrid_mtp_state_contract.md``): col 0 is the
+        SSM read page — the accepted snapshot ``accepted-1`` during verify steps —, cols
+        ``1..W`` are the per-span-token snapshot write pages (token t writes column ``1+t``,
+        so the window is the scheduler table shifted right by one; a zero entry skips the
+        write), col ``W+1`` is the conv page (always the live page: under
+        ``mamba_cache_mode 'none'`` the scheduler never promotes accepted pages, so the conv
+        rolling window must not follow ``accepted-1`` or it would jump pages whenever
+        acceptance varies between steps), and the two trailing columns carry the conv
+        readRow (``accepted-1``) and writeRows (``K-1+span-1``). Non-speculative rows
+        (accepted count 0) commit their final state to the live page: only their
+        span-length column holds the live page, the other snapshot columns are zero so the
+        span-final token writes the live page and earlier tokens write nothing.
+
+        The buffer is persistent — reallocated only when the batch grows past its capacity —
+        so its address stays stable across forwards; every fill below is a device-side op.
+        """
+        width = table.shape[1]
+        stride = width + 4  # read page + shifted scheduler columns + conv page + conv readRow/writeRows
+        rows = table.shape[0]
+        buffers = self._mamba_state_tables
+        cached = buffers.get(group_id)
+        if cached is not None and cached[0].shape[1] == stride and cached[0].shape[0] >= rows:
+            buf, span_cols = cached
+            buf.zero_()
+        else:
+            # The capture batch size is fixed per deployment, so the buffer stops moving
+            # once steady state is reached; the capacity never shrinks.
+            buf = torch.zeros((rows, stride), dtype=torch.int32, device=table.device)
+            span_cols = torch.arange(1, width + 1, device=table.device)
+            buffers[group_id] = (buf, span_cols)
+        counts = torch.zeros(rows, dtype=torch.int64, device=table.device)
+        if num_accepted is not None and num_accepted.numel() > 0:
+            kept = min(rows, num_accepted.numel())
+            counts[:kept] = num_accepted[:kept].to(device=table.device, dtype=torch.int64)
+        spec = counts > 0
+        accepted_col = (counts - 1).clamp_(min=0)  # accepted snapshot column; also the conv read row
+        live = table[:rows, 0]
+        # Col 0: the accepted snapshot page for spec rows, the live page otherwise.
+        buf[:rows, 0] = torch.where(
+            spec, table.gather(1, accepted_col.clamp_max(width - 1).unsqueeze(1)).squeeze(1), live
+        )
+        # Snapshot write pages: spec rows shift the scheduler table right by one column
+        # (widened col 1+t is span token t's page — token 0 is the committed token on the
+        # live page); non-spec rows expose the live page only at their span-length column.
+        at_span = span_cols == lens[:rows, None]
+        buf[:rows, 1 : width + 1] = torch.where(spec[:, None], table, torch.where(at_span, live[:, None], 0))
+        kernel = self._linear_conv_kernel_dim
+        buf[:rows, width + 1] = live  # conv page: the rolling window never leaves the live page
+        buf[:rows, width + 2] = accepted_col
+        buf[:rows, width + 3] = torch.where(spec, lens[:rows] + (kernel - 2), kernel - 1)
+        return buf
+
     def _append_extra_block_tables(
         self,
         meta: AttnMetaV2,
         by_group: dict[int, Any],
         kv_cache_groups: Sequence[Any],
         is_dummy: bool,
+        num_accepted: torch.Tensor | None = None,
     ) -> None:
         """Append the extra family block tables to the main-KV slot, verbatim."""
         _, extra_gids = self.adapter_xlite_model._resolve_attn_group_ids(kv_cache_groups)
@@ -1906,6 +2002,21 @@ class XliteWrapper:
                         seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
                     tables.append(self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks))
                     continue
+                # MTP widened state descriptors: mamba_cache_mode 'none' (⇒ not align on both
+                # vLLM versions). The scheduler's multi-column mamba table becomes the
+                # [rows, W+4] descriptor layout consumed by the xlite kernels (GVirt
+                # hybrid_mtp_state_contract.md); 'none' never promotes accepted pages.
+                # Width-1 tables (no spec decode) keep the legacy single-page contract below.
+                common = by_group.get(gid)
+                table = common.block_table_tensor if common is not None else None
+                if table is None or table.shape[0] < batch:
+                    if input_block_tables is None or gid >= len(input_block_tables):
+                        raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
+                    table = input_block_tables[gid]
+                table = table[:batch]
+                if table.dim() == 2 and table.shape[1] > 1:
+                    tables.append(self._accepted_state_page(gid, table, num_accepted, meta.lens))
+                    continue
             if gid in by_group:
                 tables.append(by_group[gid].block_table_tensor)
                 continue
@@ -1947,7 +2058,13 @@ class XliteWrapper:
             meta.block_tables = [self._main_block_table(common)]
         # Hybrid adapters append their mamba/tail family tables to the common main-KV slot —
         # the constant dummy batch too (its per-family entries are (1,1) zero tables).
-        self._append_extra_block_tables(meta, self._common_attn_metadata_by_group(), self._kv_cache_groups(), is_dummy)
+        self._append_extra_block_tables(
+            meta,
+            self._common_attn_metadata_by_group(),
+            self._kv_cache_groups(),
+            is_dummy,
+            None if is_dummy else self._num_accepted_tokens(),
+        )
         return meta
 
     def __call__(

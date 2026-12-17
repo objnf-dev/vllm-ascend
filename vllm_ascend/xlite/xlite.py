@@ -788,6 +788,32 @@ class HybridXliteBase(StandardXliteModel):
         self.xlite_config.max_seq_len = cdiv(self.xlite_config.max_seq_len, manager_block_size) * manager_block_size
         return kernel_block_size
 
+    @staticmethod
+    def _validate_spec_state_preconditions(vllm_config: VllmConfig) -> None:
+        """Reject speculative configurations whose state-table semantics xlite cannot honor.
+
+        RecoverSSM zeroes the align gather width and rewrites the GDN metadata's accepted
+        counts for its native-only verify/commit path, so its state window has no xlite
+        counterpart. Adaptive verification produces mid-request single-token speculative
+        rows: the SSM decode kernel writes its read page instead of the span-token snapshot
+        page, corrupting the carried state (GVirt ProcessHead; pending a kernel-side fix).
+        """
+        spec = vllm_config.speculative_config
+        num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
+        if num_spec <= 0:
+            return
+        if getattr(vllm_config.cache_config, "use_replayssm", False):
+            raise RuntimeError(
+                "xlite hybrid does not support RecoverSSM (--use-replayssm) together with "
+                "speculative decoding: disable --use-replayssm or speculative decoding."
+            )
+        if getattr(spec, "enable_adaptive_verification", False):
+            raise RuntimeError(
+                "xlite hybrid does not support adaptive verification together with "
+                "speculative decoding yet: mid-request zero-draft steps corrupt the SSM "
+                "state page. Disable enable_adaptive_verification."
+            )
+
     # ---- model loading ---------------------------------------------------------------------
 
     def _get_rope(self, layer_idx: int = 0) -> AscendRotaryEmbedding | None:
@@ -1632,6 +1658,8 @@ class XliteWrapper:
 
         set_dummy_tensor(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
         self.adapter_xlite_model = get_adapter_xlite_model(npu_runner, vllm_config)  # python adapter instance
+        if isinstance(self.adapter_xlite_model, HybridXliteBase):
+            HybridXliteBase._validate_spec_state_preconditions(vllm_config)
         self.xlite_model = self.adapter_xlite_model.xlite_model  # xlite C++ model instance
         self.freq_cis = self.adapter_xlite_model.rope_cossin_cache
         xlite_config = self.adapter_xlite_model.xlite_config
@@ -1817,11 +1845,18 @@ class XliteWrapper:
         align: bool,
         num_speculative_blocks: int,
     ) -> torch.Tensor:
-        """Resolve each request's active mamba state page using the native align rules."""
+        """Gather each request's live mamba state-page window using the native align rules.
+
+        Returns the full ``[rows, 1 + num_speculative_blocks]`` window: column 0 is the
+        running-state page and column j the write page of verify-span token j — the same
+        column semantics the none-mode scheduler table carries, so MTP steps can feed it
+        straight into :meth:`_accepted_state_page`. Callers wanting the legacy single-page
+        descriptor slice ``[:, :1]`` themselves.
+        """
         from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
         state_table = mamba_get_block_table_tensor(table, seq_lens, spec, align, num_speculative_blocks)
-        return state_table[:, :1].to(dtype=torch.int32).contiguous()
+        return state_table.to(dtype=torch.int32).contiguous()
 
     def _num_accepted_tokens(self) -> torch.Tensor | None:
         """Per-request accepted counts from the native GDN metadata, if spec decode is active."""
@@ -1958,12 +1993,28 @@ class XliteWrapper:
                             raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
                         table = input_block_tables[gid][:batch]
                         seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
-                    tables.append(self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks))
+                    state_table = self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks)
+                    if num_speculative_blocks > 0:
+                        # MTP: the gathered per-token window is column-isomorphic to the
+                        # none-mode scheduler table (col 0 = running page, col j = span token
+                        # j's write page), so the widened [rows, W+4] conversion applies
+                        # unchanged — align's preprocess/postprocess keeps the running state
+                        # and accepted-count invariants that conversion re-derives. Prefill
+                        # checkpoint blocks extend the align state window beyond the gathered
+                        # columns; reject them until audited.
+                        if getattr(params, "num_prefill_checkpoint_blocks", 0):
+                            raise ValueError(
+                                f"xlite hybrid: align-mode MTP state tables do not support "
+                                f"prefill checkpoint blocks yet (group {gid})"
+                            )
+                        tables.append(self._accepted_state_page(gid, state_table, num_accepted, meta.lens))
+                    else:
+                        tables.append(state_table[:, :1].contiguous())
                     continue
-                # MTP widened state descriptors: mamba_cache_mode 'none' (⇒ not align on both
-                # vLLM versions). The scheduler's multi-column mamba table becomes the
-                # [rows, W+4] descriptor layout consumed by the xlite kernels (GVirt
-                # hybrid_mtp_state_contract.md); 'none' never promotes accepted pages.
+                # MTP widened state descriptors, none mode: the scheduler's multi-column
+                # mamba table becomes the [rows, W+4] descriptor layout consumed by the xlite
+                # kernels (GVirt hybrid_mtp_state_contract.md); 'none' never promotes accepted
+                # pages (align mode converts its gathered window above, which is equivalent).
                 # Width-1 tables (no spec decode) keep the legacy single-page contract below.
                 common = by_group.get(gid)
                 table = common.block_table_tensor if common is not None else None
